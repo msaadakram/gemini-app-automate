@@ -77,6 +77,13 @@ A reverse-engineered asynchronous Python wrapper for the [Google Gemini](https:/
   - [Cookie Setup](#cookie-setup)
   - [CLI Commands](#cli-commands)
   - [Deep Research Workflow](#deep-research-workflow)
+- [Nano Banana 3 Image CLI](#nano-banana-3-image-cli)
+  - [Install the Local Image Workflow](#install-the-local-image-workflow)
+  - [Import Browser Cookies](#import-browser-cookies)
+  - [Keep the Session Alive](#keep-the-session-alive)
+  - [Generate and Edit Images](#generate-and-edit-images)
+  - [Call the Generator from Python](#call-the-generator-from-python)
+  - [Automation and Troubleshooting](#automation-and-troubleshooting)
 - [References](#references)
 - [Stargazers](#stargazers)
 
@@ -150,6 +157,7 @@ from gemini_webapi import GeminiClient
 # Replace with the Cookie request header of a signed-in gemini.google.com session.
 # It must include __Secure-1PSID; the rest of the signed-in set is now required too.
 Cookie_Header = "__Secure-1PSID=...; __Secure-1PSIDTS=...; SID=...; HSID=...; SSID=...; APISID=...; SAPISID=...; OSID=..."
+
 
 async def main():
     # If browser-cookie3 is installed, simply use `client = GeminiClient()`
@@ -840,6 +848,284 @@ python cli.py --cookies-json cookies.json research get c_abc123
 # 4. Save result to a file
 python cli.py --cookies-json cookies.json research get c_abc123 --output report.md
 ```
+
+## Nano Banana 3 Image CLI
+
+This repository includes a local image workflow built around Gemini Images Studio. It generates images with the Nano Banana 3 backend, follows the web app's full-size download flow, saves the result locally, and reports the actual dimensions and quality tier.
+
+The workflow uses an authenticated `gemini.google.com` web session. It does not require an official Gemini API key, but it does require a signed-in browser session with an eligible account.
+
+> [!IMPORTANT]
+>
+> The Images Studio route uses internal web-protocol fields that Google can change without notice. Keep the helper files updated if the request shape or download flow stops working.
+
+### Install the Local Image Workflow
+
+Clone the repository and install it in an editable environment. Python 3.11 or newer is required.
+
+```sh
+git clone https://github.com/msaadakram/gemini-app-automate.git
+cd gemini-app-automate
+
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install --upgrade pip
+pip install -e .
+```
+
+All commands below are run from the repository root.
+
+### Import Browser Cookies
+
+Sign in to [gemini.google.com](https://gemini.google.com), export its cookies, and save the export as a local JSON file or text file. Export the complete signed-in cookie set where available, including `__Secure-1PSID` and `__Secure-1PSIDTS`.
+
+The importer accepts a browser extension's array-of-objects export, a `{ "cookies": ... }` export, a simple cookie dictionary, or a raw `Cookie` header. The values below are placeholders and must be replaced by your browser export.
+
+```json
+{
+  "__Secure-1PSID": "...",
+  "__Secure-1PSIDTS": "...",
+  "SID": "...",
+  "HSID": "...",
+  "SSID": "...",
+  "APISID": "...",
+  "SAPISID": "...",
+  "OSID": "..."
+}
+```
+
+Import the file into the normalized local credential store:
+
+```sh
+PYTHONPATH=src .venv/bin/python import_cookies.py browser-cookies.json
+```
+
+You can also pipe an export from standard input:
+
+```sh
+cat browser-cookies.json | PYTHONPATH=src .venv/bin/python import_cookies.py
+```
+
+Use a different destination with `--target`:
+
+```sh
+PYTHONPATH=src .venv/bin/python import_cookies.py browser-cookies.json --target ./private/cookies.json
+```
+
+`import_cookies.py` writes the destination atomically with owner-only permissions. Verify the result on Linux:
+
+```sh
+stat -c '%a %n' cookies.json
+# 600 cookies.json
+```
+
+`cookies.json`, the guide's `browser-cookies.json`, and temporary cookie files are ignored by Git. Do not commit them or paste their values into logs, issues, or chat messages.
+
+### Keep the Session Alive
+
+The image CLI refreshes cookies while it is running. For repeated calls or a long-lived service, run the keepalive helper as a separate process:
+
+```sh
+nohup env PYTHONPATH=src .venv/bin/python -u session_keepalive.py \
+  --interval 300 \
+  --heartbeat 60 \
+  >> session-keepalive.log 2>&1 &
+```
+
+The defaults rotate `__Secure-1PSIDTS` every five minutes and send an activity heartbeat every minute. The process writes its PID to `.gemini-session.pid`.
+
+Check or stop it with:
+
+```sh
+ps -p "$(cat .gemini-session.pid)"
+
+kill -TERM "$(cat .gemini-session.pid)"
+```
+
+To rotate the session once and exit, useful for a scheduled job:
+
+```sh
+PYTHONPATH=src .venv/bin/python session_keepalive.py --once
+```
+
+When replacing an expired cookie export, stop the existing keepalive first, import the new export, and then start the keepalive again. Otherwise, the old process can overwrite the new cookie file with its previous in-memory session.
+
+The keepalive process lives only as long as its host environment. Restart it from a service manager, container startup command, or Codespaces startup command when the environment is recreated.
+
+### Generate and Edit Images
+
+Generate a `16:9` image with the full-size download path enabled:
+
+```sh
+PYTHONPATH=src .venv/bin/python create_image.py \
+  "A cinematic wide shot of a futuristic glass observatory above the clouds at blue hour" \
+  --image-studio \
+  --aspect 16:9 \
+  --model gemini-4-hydrogen \
+  --output-dir generated_images
+```
+
+`gemini-4-hydrogen` is the current Images Studio coordinator model. The `/image` request route selects the Nano Banana 3 backend. Omit `--model` to let the helper choose the available coordinator automatically, or pass `--model auto` to let Gemini choose it.
+
+For example, a square image is generated with:
+
+```sh
+PYTHONPATH=src .venv/bin/python create_image.py \
+  "A minimalist product photograph of a glass perfume bottle" \
+  --image-studio \
+  --aspect 1:1 \
+  --output-dir generated_images
+```
+
+Supported native aspect ratios are:
+
+| Option | Result |
+| --- | --- |
+| `--aspect 1:1` | Square |
+| `--aspect 9:16` | Portrait |
+| `--aspect 3:4` | Portrait |
+| `--aspect 4:3` | Landscape |
+| `--aspect 16:9` | Widescreen |
+
+To edit one or more local images, repeat the `--input` option:
+
+```sh
+PYTHONPATH=src .venv/bin/python create_image.py \
+  "Replace the background with a sunlit alpine forest while preserving the product" \
+  --image-studio \
+  --aspect 1:1 \
+  --input assets/product.png \
+  --output-dir generated_images
+```
+
+By default, generation runs as a Temporary Chat so it is not added to Gemini history. Add `--save-chat` when the conversation should be retained:
+
+```sh
+PYTHONPATH=src .venv/bin/python create_image.py \
+  "An editorial illustration of a desert observatory at night" \
+  --image-studio \
+  --save-chat
+```
+
+Other useful options are:
+
+| Option | Purpose |
+| --- | --- |
+| `--cookies PATH` | Use a different cookie store; default is `cookies.json` |
+| `--output-dir PATH` | Change the output directory; default is `generated_images` |
+| `--proxy URL` | Send requests through an HTTP or HTTPS proxy |
+| `--timeout SECONDS` | Change the request timeout; default is `300` |
+| `--input PATH` | Add an input image; repeat for multiple images |
+| `--model NAME` | Select a coordinator model or use `auto` |
+
+A successful run prints a safe summary rather than signed media URLs:
+
+```text
+Gemini Images studio: backend=Nano Banana 3, coordinator=gemini-4-hydrogen, aspect=16:9, quality=full-size (2K when available)
+Saved: /path/to/generated_images/20261218100318_d56ee403d1_1_example.jpg
+Image: 2688x1512 JPG — 2K quality
+```
+
+Current web full-size output commonly measures `2688x1512` for `16:9` and `2048x2048` for `1:1`. These are web-route dimensions, not guaranteed official API dimensions. The CLI reads the saved file and prints its actual dimensions. It also prints a warning if a response falls back below the 2K tier.
+
+Inspect a saved file independently with:
+
+```sh
+file generated_images/*.jpg
+```
+
+### Call the Generator from Python
+
+The CLI can be called as a subprocess, or the underlying workflow can be imported directly. The following example generates and saves an image without exposing the signed media URL:
+
+```python
+import asyncio
+from pathlib import Path
+
+from cookie_store import load_cookie_mapping
+from gemini_webapi import GeminiClient
+from gemini_webapi.constants import AccountStatus
+from gemini_webapi.types.image import GeneratedImage
+from image_studio import image_studio_request
+
+
+async def generate_image(
+    prompt: str,
+    aspect: str = "16:9",
+    output_dir: str = "generated_images",
+) -> list[str]:
+    cookies = load_cookie_mapping(Path("cookies.json"))
+    client = GeminiClient(cookies=cookies)
+
+    try:
+        with image_studio_request(aspect):
+            await client.init(timeout=300, auto_refresh=True)
+            if client.account_status != AccountStatus.AVAILABLE:
+                raise RuntimeError("Gemini authentication is unavailable")
+
+            response = await client.generate_content(
+                prompt,
+                model="gemini-4-hydrogen",
+                temporary=True,
+            )
+
+            if not response.images:
+                raise RuntimeError("Gemini returned no images")
+
+            saved_paths = []
+            for index, image in enumerate(response.images, start=1):
+                if isinstance(image, GeneratedImage):
+                    saved_path = await image.save(
+                        path=output_dir,
+                        filename=f"generated_{index}",
+                        verbose=False,
+                        full_size=True,
+                    )
+                else:
+                    saved_path = await image.save(
+                        path=output_dir,
+                        filename=f"generated_{index}",
+                        verbose=False,
+                    )
+                saved_paths.append(saved_path)
+
+            return saved_paths
+    finally:
+        await client.close()
+
+
+paths = asyncio.run(
+    generate_image("A wide editorial photograph of a modern railway station at dawn")
+)
+print("\n".join(paths))
+```
+
+> [!WARNING]
+>
+> `image_studio_request` temporarily changes process-global web request settings. Serialize calls made in the same Python process, or invoke `create_image.py` as a subprocess when running parallel workers.
+
+### Automation and Troubleshooting
+
+`create_image.py` uses these exit codes:
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | At least one image was generated and saved |
+| `1` | Gemini returned no images |
+| `2` | Authentication, local configuration, HTTP transport, or download failure |
+
+Other uncaught upstream Gemini errors return a nonzero process exit and include a traceback for diagnostics.
+
+Common problems:
+
+- **Authentication expired**: export fresh cookies, stop the old keepalive, run `import_cookies.py`, and restart the keepalive.
+- **No images returned**: explicitly ask Gemini to generate an image and use `--image-studio`.
+- **Model unavailable**: omit `--model` or run `python cli.py --cookies-json cookies.json models` to inspect the models available to the account.
+- **Image is below 2K**: retry the request and check the CLI's dimension warning. The web account, selected model, or a temporary upstream fallback can affect the returned size.
+- **Image generation is unavailable**: check the account's region, age, and subscription eligibility in the Gemini web app.
+- **Keepalive disappears after restart**: the daemon is tied to the lifetime of the local environment; add it to the environment's startup configuration.
+
+Treat `cookies.json` as an active login credential. Rotate the browser session if the cookie export or credential file has ever been shared, and keep GitHub or other deployment tokens in a secret manager rather than in source files or shell history.
 
 ## References
 

@@ -206,5 +206,7 @@ temp/
 
 # Cookies and credentials
 cookies.json
+browser-cookies.json
+browser-cookie-export.json
 .cookies.json.*.tmp
 *.cookies

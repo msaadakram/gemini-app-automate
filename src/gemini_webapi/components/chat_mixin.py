@@ -44,7 +44,12 @@ class ChatMixin:
         def _check_account_status(self, raise_error: bool = False) -> bool: ...
 
         def _parse_candidate(
-            self, candidate_data: list[Any], cid: str, rid: str, rcid: str
+            self,
+            candidate_data: list[Any],
+            cid: str,
+            rid: str,
+            rcid: str,
+            temporary: bool = False,
         ) -> tuple[Any, ...]: ...
 
     def __init__(self, *args, **kwargs):

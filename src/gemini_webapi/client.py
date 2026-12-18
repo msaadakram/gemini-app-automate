@@ -121,6 +121,35 @@ def _cookie_jar(cookies: Cookies | dict[str, str] | str) -> Cookies:
     return jar
 
 
+def _jspb_booleans(value: Any) -> Any:
+    """Convert JSPB booleans to the numeric representation used by the web app."""
+    if isinstance(value, bool):
+        return 1 if value else 0
+    if isinstance(value, list):
+        return [_jspb_booleans(item) for item in value]
+    return value
+
+
+def _generated_image_id(rcid: str, variant: int, index: int) -> str:
+    """Calculate the image ID used by the web app when the media entry omits it."""
+    raw = f"{rcid}_{variant}_{index}".encode("utf-16-le")
+    units = [raw[offset] | (raw[offset + 1] << 8) for offset in range(0, len(raw), 2)]
+
+    hash_value = 0
+    for unit in units:
+        hash_value = ((hash_value << 5) - hash_value + unit) & 0xFFFFFFFF
+    if hash_value & 0x80000000:
+        hash_value -= 0x100000000
+
+    encoded = ""
+    number = abs(hash_value)
+    while number:
+        number, remainder = divmod(number, 36)
+        encoded = "0123456789abcdefghijklmnopqrstuvwxyz"[remainder] + encoded
+    encoded = (encoded or "0")[-12:]
+    return (encoded * 8)[:16]
+
+
 class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
     """Async requests client interface for gemini.google.com.
 
@@ -1751,7 +1780,11 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                                                 generated_media,
                                                 citations,
                                             ) = self._parse_candidate(
-                                                candidate_data, cid, rid, rcid
+                                                candidate_data,
+                                                cid,
+                                                rid,
+                                                rcid,
+                                                temporary=temporary,
                                             )
 
                                             deep_research_plan = None
@@ -2139,7 +2172,12 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
         await self._fetch_usage_info()
 
     def _parse_candidate(
-        self, candidate_data: list[Any], cid: str, rid: str, rcid: str
+        self,
+        candidate_data: list[Any],
+        cid: str,
+        rid: str,
+        rcid: str,
+        temporary: bool = False,
     ) -> tuple[
         str,
         str,
@@ -2161,6 +2199,9 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
             Reply ID.
         rcid: `str`
             Reply candidate ID.
+        temporary: `bool`, optional
+            Whether the turn belongs to a Temporary Chat. The full-size download RPC
+            includes this state in its payload.
 
         Returns
         -------
@@ -2229,6 +2270,9 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                         rid=rid,
                         rcid=rcid,
                         image_id=image_id,
+                        download_entry=gen_img_data,
+                        image_index=img_idx,
+                        temporary=temporary,
                     )
                 )
 
@@ -2304,28 +2348,46 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
         )
 
     async def _get_full_size_image(
-        self, cid: str, rid: str, rcid: str, image_id: str
+        self,
+        cid: str,
+        rid: str,
+        rcid: str,
+        image_id: str,
+        download_entry: list[Any] | None = None,
+        image_index: int = 0,
+        temporary: bool = False,
     ) -> str | None:
-        """Get the full size URL of an image."""
+        """Get the full-size URL of an image through the web app's download RPC."""
         try:
-            payload = [
-                [
-                    [None, None, None, [None, None, None, None, None, ""]],
-                    [image_id, 0],
-                    None,
-                    [19, ""],
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    "",
-                ],
-                [rid, rcid, cid, None, ""],
-                1,
-                0,
-                1,
-            ]
+            if download_entry:
+                payload = self._build_full_size_image_payload(
+                    cid=cid,
+                    rid=rid,
+                    rcid=rcid,
+                    download_entry=download_entry,
+                    image_index=image_index,
+                    temporary=temporary,
+                )
+            else:
+                # Compatibility path for images created without the raw media entry.
+                payload = [
+                    [
+                        [None, None, None, [None, None, None, None, None, ""]],
+                        [image_id, 0],
+                        None,
+                        [19, ""],
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        "",
+                    ],
+                    [rid, rcid, cid, None, ""],
+                    1,
+                    0,
+                    1,
+                ]
 
             response = await self._batch_execute(
                 [
@@ -2337,10 +2399,76 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
             )
 
             response_data = extract_json_from_response(response.text)
-            return get_nested_value(json.loads(get_nested_value(response_data, [0, 2], "[]")), [0])
+            result = json.loads(get_nested_value(response_data, [0, 2], "[]"))
+            return get_nested_value(result, [0])
         except Exception:
             logger.debug("_get_full_size_image Could not retrieve full size URL via RPC.")
             return None
+
+    def _build_full_size_image_payload(
+        self,
+        cid: str,
+        rid: str,
+        rcid: str,
+        download_entry: list[Any],
+        image_index: int,
+        temporary: bool,
+    ) -> list[Any]:
+        """Rebuild the DownloadGeneratedImage payload from the original media entry."""
+        token = get_nested_value(download_entry, [0, 3, 5])
+        placeholder = get_nested_value(download_entry, [1, 0])
+        if not isinstance(token, str) or not token:
+            raise ValueError("Generated image entry does not contain a media token")
+        if not isinstance(placeholder, str) or not placeholder:
+            raise ValueError("Generated image entry does not contain a placeholder URL")
+
+        variant_value = get_nested_value(download_entry, [1, 1], 0)
+        variant = variant_value if isinstance(variant_value, int) else 0
+        source = get_nested_value(download_entry, [3], [])
+        if not isinstance(source, list):
+            source = []
+
+        details: list[Any] = [None] * 23
+        category = get_nested_value(source, [0], 0)
+        details[0] = category if isinstance(category, int) else 0
+        name = get_nested_value(source, [1], "")
+        details[1] = name if isinstance(name, str) else ""
+        flag = get_nested_value(source, [16], False)
+        details[16] = 1 if flag is True else 0
+        details[18] = get_nested_value(source, [18])
+        details[22] = _jspb_booleans(get_nested_value(source, [22]))
+        while details and details[-1] is None:
+            details.pop()
+
+        artifact_id = get_nested_value(download_entry, [8], "")
+        if not isinstance(artifact_id, str):
+            artifact_id = ""
+        image_id_value = get_nested_value(download_entry, [9], "")
+        image_id = (
+            image_id_value
+            if isinstance(image_id_value, str) and image_id_value
+            else _generated_image_id(rcid, variant, image_index)
+        )
+
+        media = [
+            [None, None, None, [None, None, None, None, None, token]],
+            [placeholder, variant],
+            None,
+            details,
+            None,
+            None,
+            None,
+            None,
+            artifact_id,
+            image_id,
+        ]
+        return [
+            media,
+            [rid, rcid, cid, None, image_id],
+            1,
+            1 if temporary else 0,
+            1,
+        ]
 
     @running(retry=2)
     async def _batch_execute(

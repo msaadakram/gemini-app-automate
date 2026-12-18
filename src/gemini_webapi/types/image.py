@@ -4,6 +4,7 @@ from datetime import datetime
 from pathlib import Path
 from textwrap import shorten
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from curl_cffi import CurlFollow, CurlHttpVersion
 from curl_cffi.requests import AsyncSession
@@ -12,6 +13,20 @@ from pydantic import BaseModel, ConfigDict
 
 from gemini_webapi.constants import BROWSER_TYPE, Headers, format_http_version
 from gemini_webapi.utils import logger
+
+
+def _full_size_download_url(url: str) -> str:
+    """Turn a signed media URL into the web app's full-size download URL."""
+    parts = urlsplit(url)
+    path = parts.path
+    final_segment = path.rsplit("/", 1)[-1]
+    if "=" in final_segment:
+        path = path[: -len(final_segment)] + final_segment.split("=", 1)[0]
+
+    query = parse_qsl(parts.query, keep_blank_values=True)
+    query = [(name, value) for name, value in query if name != "alr"]
+    query.append(("alr", "yes"))
+    return urlunsplit((parts.scheme, parts.netloc, f"{path}=d-I", urlencode(query), ""))
 
 
 class Image(BaseModel):
@@ -45,9 +60,10 @@ class Image(BaseModel):
         return self.url
 
     def __repr__(self) -> str:
-        return (
-            f"Image(title={self.title!r}, alt={shorten(self.alt, width=100)!r}, url={self.url!r})"
-        )
+        return f"Image(title={self.title!r}, alt={shorten(self.alt, width=100)!r}, url=[REDACTED])"
+
+    def __str__(self) -> str:
+        return self.__repr__()
 
     async def save(
         self,
@@ -122,7 +138,8 @@ class Image(BaseModel):
         response = await req_client.get(self.url, headers=Headers.REFERER.value)
         if verbose:
             logger.debug(
-                f"HTTP Request: GET {self.url} [{response.status_code}] (HTTP/{format_http_version(response.http_version)})"
+                f"HTTP Request: GET image [{response.status_code}] "
+                f"(HTTP/{format_http_version(response.http_version)})"
             )
 
         if response.status_code != 200:
@@ -174,6 +191,9 @@ class GeneratedImage(Image):
     rid: str = ""
     rcid: str = ""
     image_id: str = ""
+    download_entry: list[Any] | None = None
+    image_index: int = 0
+    temporary: bool = False
 
     # @override
     async def _perform_save(
@@ -213,23 +233,38 @@ class GeneratedImage(Image):
                         rid=self.rid,
                         rcid=self.rcid,
                         image_id=self.image_id,
+                        download_entry=self.download_entry,
+                        image_index=self.image_index,
+                        temporary=self.temporary,
                     )
                     if original_url:
-                        req_url = f"{original_url}=d-I?alr=yes"
+                        req_url = _full_size_download_url(original_url)
 
-                        response = await req_client.get(req_url, headers=Headers.REFERER.value)
-                        response.raise_for_status()
-                        url_text = response.text
+                        # The RPC returns a signed relay URL. Google's media host can
+                        # answer with another text/plain relay before it returns the
+                        # image, so follow that small chain instead of assuming a fixed
+                        # number of hops.
+                        for _ in range(8):
+                            response = await req_client.get(req_url, headers=Headers.REFERER.value)
+                            response.raise_for_status()
+                            content_type = response.headers.get("content-type", "").lower()
+                            if content_type.startswith("image/"):
+                                self.url = req_url
+                                return await super()._perform_save(
+                                    req_client, path_obj, filename, verbose
+                                )
 
-                        response = await req_client.get(url_text, headers=Headers.REFERER.value)
-                        response.raise_for_status()
-                        self.url = response.text
+                            next_url = response.text.strip()
+                            if not next_url.startswith("https://"):
+                                raise HTTPError("Full-size image download did not return an image")
+                            req_url = next_url
 
-                        return await super()._perform_save(req_client, path_obj, filename, verbose)
+                        raise HTTPError("Full-size image download exceeded the redirect limit")
 
                 except Exception as e:
                     logger.debug(
-                        f"Failed to fetch full size image URL via RPC: {e}, falling back to default URL suffix."
+                        "Failed to fetch the full-size image "
+                        f"({type(e).__name__}); falling back to the default URL suffix."
                     )
 
             if "=s1024-rj" in self.url:
